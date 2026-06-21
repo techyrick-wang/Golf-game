@@ -1,0 +1,994 @@
+import machine
+import test.st7789 as st7789
+import time
+import math
+import random
+from machine import Pin, ADC
+from test.fonts import vga2_8x8 as font1
+from test.fonts import vga1_16x32 as font2
+
+
+# =========================
+# SCREEN SETUP
+# =========================
+
+st7789_res = 0
+st7789_dc = 1
+
+disp_width = 240
+disp_height = 240
+
+spi_sck = machine.Pin(2)
+spi_tx = machine.Pin(3)
+
+spi0 = machine.SPI(
+    0,
+    baudrate=40000000,
+    phase=1,
+    polarity=1,
+    sck=spi_sck,
+    mosi=spi_tx
+)
+
+display = st7789.ST7789(
+    spi0,
+    disp_width,
+    disp_height,
+    reset=machine.Pin(st7789_res, machine.Pin.OUT),
+    dc=machine.Pin(st7789_dc, machine.Pin.OUT),
+    xstart=0,
+    ystart=0,
+    rotation=1
+)
+
+
+# =========================
+# CONTROLS
+# =========================
+
+xAxis = ADC(Pin(28))
+yAxis = ADC(Pin(29))
+
+buttonB = Pin(5, Pin.IN, Pin.PULL_UP)  # Reset current hole
+buttonA = Pin(6, Pin.IN, Pin.PULL_UP)  # Shoot
+
+
+# =========================
+# COLORS
+# =========================
+
+GREEN = 0x07E0
+WHITE = 0xFFFF
+BLACK = 0x0000
+BLUE = 0x001F
+WATER_BLUE = 0x04BF
+YELLOW = 0xFFE0
+SAND = 0xFD20
+BROWN = 0xA145
+RED = 0xF800
+
+
+# =========================
+# GAME SETTINGS
+# =========================
+
+COURSE_W = 180
+SCREEN_H = 240
+
+BALL_SIZE = 6
+BALL_R = 4
+HOLE_SIZE = 14
+
+CENTER = 32768
+DEADZONE = 6000
+
+SHOT_POWER = 19.5
+FRICTION = 0.972
+BUNKER_FRICTION = 0.90
+STOP_SPEED = 0.35
+
+NUM_HOLES = 9
+
+ball_x = 20
+ball_y = 200
+
+last_shot_x = 20
+last_shot_y = 200
+
+vx = 0
+vy = 0
+
+aim_dx = 0.7
+aim_dy = -0.7
+
+hole_strokes = 0
+total_strokes = 0
+level = 1
+game_won = False
+
+courses = []
+
+pending_water = False
+pending_hole = False
+
+
+# =========================
+# BASIC COLLISION
+# =========================
+
+def rects_overlap(x1, y1, w1, h1, x2, y2, w2, h2):
+    if x1 + w1 <= x2:
+        return False
+    if x1 >= x2 + w2:
+        return False
+    if y1 + h1 <= y2:
+        return False
+    if y1 >= y2 + h2:
+        return False
+    return True
+
+
+# =========================
+# RANDOM COURSE MAKER
+# =========================
+
+def random_seed():
+    try:
+        seed = time.ticks_ms() + xAxis.read_u16() + yAxis.read_u16()
+        random.seed(seed)
+    except:
+        pass
+
+
+def safe_spot(x, y, w, h, start, hole, placed):
+    sx, sy = start
+    hx, hy = hole
+
+    if rects_overlap(x, y, w, h, sx - 25, sy - 25, 60, 60):
+        return False
+
+    if rects_overlap(x, y, w, h, hx - 25, hy - 25, 65, 65):
+        return False
+
+    for item in placed:
+        ix, iy, iw, ih = item
+        if rects_overlap(x, y, w, h, ix - 8, iy - 8, iw + 16, ih + 16):
+            return False
+
+    return True
+
+
+def add_random_rects(amount, start, hole, placed, min_w, max_w, min_h, max_h):
+    new_items = []
+    tries = 0
+
+    while len(new_items) < amount and tries < 150:
+        tries += 1
+
+        w = random.randint(min_w, max_w)
+        h = random.randint(min_h, max_h)
+
+        x = random.randint(20, COURSE_W - w - 20)
+        y = random.randint(35, SCREEN_H - h - 25)
+
+        all_placed = placed + new_items
+
+        if safe_spot(x, y, w, h, start, hole, all_placed):
+            new_items.append((x, y, w, h))
+
+    return new_items
+
+
+def make_random_hole(hole_number):
+    start_x = random.randint(12, 45)
+    start_y = random.randint(180, 215)
+
+    hole_x = random.randint(110, 155)
+    hole_y = random.randint(15, 70)
+
+    start = (start_x, start_y)
+    hole = (hole_x, hole_y)
+
+    placed = []
+
+    obstacle_count = 1 + (hole_number // 3)
+
+    if obstacle_count > 4:
+        obstacle_count = 4
+
+    obstacles = []
+    tries = 0
+
+    while len(obstacles) < obstacle_count and tries < 150:
+        tries += 1
+
+        if random.randint(0, 1) == 0:
+            ow = random.randint(35, 85)
+            oh = random.randint(10, 16)
+        else:
+            ow = random.randint(10, 18)
+            oh = random.randint(35, 90)
+
+        ox = random.randint(20, COURSE_W - ow - 20)
+        oy = random.randint(45, SCREEN_H - oh - 35)
+
+        if safe_spot(ox, oy, ow, oh, start, hole, placed):
+            obstacles.append((ox, oy, ow, oh))
+            placed.append((ox, oy, ow, oh))
+
+    bunker_count = 1 + random.randint(0, 1)
+
+    if hole_number >= 5:
+        bunker_count = 2
+
+    bunkers = add_random_rects(
+        bunker_count,
+        start,
+        hole,
+        placed,
+        24,
+        50,
+        18,
+        36
+    )
+
+    for b in bunkers:
+        placed.append(b)
+
+    water_count = 1
+
+    if hole_number >= 7:
+        water_count = 2
+
+    waters = add_random_rects(
+        water_count,
+        start,
+        hole,
+        placed,
+        30,
+        65,
+        20,
+        48
+    )
+
+    for w in waters:
+        placed.append(w)
+
+    if hole_number <= 3:
+        par = 3
+    elif hole_number <= 6:
+        par = 4
+    else:
+        par = 5
+
+    return {
+        "par": par,
+        "start": start,
+        "hole": hole,
+        "obstacles": obstacles,
+        "bunkers": bunkers,
+        "waters": waters
+    }
+
+
+def make_course():
+    global courses
+
+    random_seed()
+    courses = []
+
+    for i in range(NUM_HOLES):
+        courses.append(make_random_hole(i + 1))
+
+
+# =========================
+# SCORE WORDS
+# =========================
+
+def score_name(shots, par):
+    diff = shots - par
+
+    if diff <= -3:
+        return "ALBATROSS"
+    elif diff == -2:
+        return "EAGLE"
+    elif diff == -1:
+        return "BIRDIE"
+    elif diff == 0:
+        return "PAR"
+    elif diff == 1:
+        return "BOGEY"
+    elif diff == 2:
+        return "DOUBLE BOGEY"
+    elif diff == 3:
+        return "TRIPLE BOGEY"
+    else:
+        return "+" + str(diff)
+
+
+def total_par_all():
+    total = 0
+
+    for hole in courses:
+        total += hole["par"]
+
+    return total
+
+
+def final_score_text():
+    diff = total_strokes - total_par_all()
+
+    if diff == 0:
+        return "EVEN"
+    elif diff > 0:
+        return "+" + str(diff)
+    else:
+        return str(diff)
+
+
+# =========================
+# DRAWING SHAPES
+# =========================
+
+def safe_fill_rect(x, y, w, h, color):
+    x = int(x)
+    y = int(y)
+    w = int(w)
+    h = int(h)
+
+    if x < 0:
+        w += x
+        x = 0
+
+    if y < 0:
+        h += y
+        y = 0
+
+    if x + w > COURSE_W:
+        w = COURSE_W - x
+
+    if y + h > SCREEN_H:
+        h = SCREEN_H - y
+
+    if w > 0 and h > 0:
+        display.fill_rect(x, y, w, h, color)
+
+
+def fill_circle(cx, cy, r, color):
+    cx = int(cx)
+    cy = int(cy)
+    r = int(r)
+
+    for yy in range(-r, r + 1):
+        x_len = int(math.sqrt(r * r - yy * yy))
+        safe_fill_rect(cx - x_len, cy + yy, x_len * 2 + 1, 1, color)
+
+
+def draw_circle(cx, cy, r, color):
+    cx = int(cx)
+    cy = int(cy)
+    r = int(r)
+
+    for yy in range(-r, r + 1):
+        x_len = int(math.sqrt(r * r - yy * yy))
+        safe_fill_rect(cx - x_len, cy + yy, 1, 1, color)
+        safe_fill_rect(cx + x_len, cy + yy, 1, 1, color)
+
+
+def fill_ellipse(x, y, w, h, color):
+    x = int(x)
+    y = int(y)
+    w = int(w)
+    h = int(h)
+
+    cx = x + w // 2
+    cy = y + h // 2
+    rx = w // 2
+    ry = h // 2
+
+    if rx <= 0 or ry <= 0:
+        return
+
+    for yy in range(-ry, ry + 1):
+        part = 1 - (yy * yy) / (ry * ry)
+
+        if part < 0:
+            part = 0
+
+        x_len = int(rx * math.sqrt(part))
+        safe_fill_rect(cx - x_len, cy + yy, x_len * 2 + 1, 1, color)
+
+
+def draw_ellipse(x, y, w, h, color):
+    x = int(x)
+    y = int(y)
+    w = int(w)
+    h = int(h)
+
+    cx = x + w // 2
+    cy = y + h // 2
+    rx = w // 2
+    ry = h // 2
+
+    if rx <= 0 or ry <= 0:
+        return
+
+    for yy in range(-ry, ry + 1):
+        part = 1 - (yy * yy) / (ry * ry)
+
+        if part < 0:
+            part = 0
+
+        x_len = int(rx * math.sqrt(part))
+        safe_fill_rect(cx - x_len, cy + yy, 1, 1, color)
+        safe_fill_rect(cx + x_len, cy + yy, 1, 1, color)
+
+
+def draw_rounded_log(x, y, w, h, color):
+    x = int(x)
+    y = int(y)
+    w = int(w)
+    h = int(h)
+
+    r = h // 2
+
+    if w <= h:
+        fill_ellipse(x, y, w, h, color)
+        draw_ellipse(x, y, w, h, BLACK)
+        return
+
+    safe_fill_rect(x + r, y, w - h, h, color)
+    fill_circle(x + r, y + r, r, color)
+    fill_circle(x + w - r, y + r, r, color)
+
+    draw_circle(x + r, y + r, r, BLACK)
+    draw_circle(x + w - r, y + r, r, BLACK)
+    safe_fill_rect(x + r, y, w - h, 1, BLACK)
+    safe_fill_rect(x + r, y + h - 1, w - h, 1, BLACK)
+
+
+# =========================
+# DRAW COURSE
+# =========================
+
+def draw_water_item(water):
+    wx, wy, ww, wh = water
+
+    fill_ellipse(wx, wy, ww, wh, WATER_BLUE)
+    draw_ellipse(wx, wy, ww, wh, BLUE)
+
+    safe_fill_rect(wx + 6, wy + wh // 2, ww // 4, 2, BLUE)
+    safe_fill_rect(wx + ww // 2, wy + wh // 2 + 5, ww // 4, 2, BLUE)
+
+
+def draw_bunker_item(bunker):
+    bx, by, bw, bh = bunker
+
+    fill_ellipse(bx, by, bw, bh, SAND)
+    draw_ellipse(bx, by, bw, bh, BROWN)
+
+    safe_fill_rect(bx + bw // 3, by + bh // 2, 2, 2, BROWN)
+    safe_fill_rect(bx + bw // 2, by + bh // 3, 2, 2, BROWN)
+    safe_fill_rect(bx + bw - 10, by + bh // 2, 2, 2, BROWN)
+
+
+def draw_obstacle_item(obs):
+    ox, oy, ow, oh = obs
+
+    if ow > oh:
+        draw_rounded_log(ox, oy, ow, oh, BROWN)
+    else:
+        fill_ellipse(ox, oy, ow, oh, BROWN)
+        draw_ellipse(ox, oy, ow, oh, BLACK)
+
+
+def draw_hole():
+    data = courses[level - 1]
+    hx, hy = data["hole"]
+
+    cx = hx + HOLE_SIZE // 2
+    cy = hy + HOLE_SIZE // 2
+
+    fill_circle(cx, cy, HOLE_SIZE // 2, BLACK)
+    draw_circle(cx, cy, HOLE_SIZE // 2 + 1, YELLOW)
+
+
+def draw_course_items():
+    data = courses[level - 1]
+
+    for water in data["waters"]:
+        draw_water_item(water)
+
+    for bunker in data["bunkers"]:
+        draw_bunker_item(bunker)
+
+    for obs in data["obstacles"]:
+        draw_obstacle_item(obs)
+
+    draw_hole()
+    display.rect(0, 0, COURSE_W, SCREEN_H, WHITE)
+
+
+def draw_side_panel():
+    data = courses[level - 1]
+
+    display.fill_rect(181, 0, 59, 240, BLACK)
+    display.fill_rect(181, 0, 4, 240, WHITE)
+
+    display.text(font1, "GOLF", 190, 8, color=YELLOW)
+
+    display.text(font1, "Hole", 190, 30, color=WHITE)
+    display.text(font2, str(level), 190, 44, color=WHITE)
+
+    display.text(font1, "of 9", 195, 78, color=WHITE)
+
+    display.text(font1, "Par", 190, 98, color=WHITE)
+    display.text(font2, str(data["par"]), 195, 112, color=WHITE)
+
+    display.text(font1, "Shots", 188, 148, color=WHITE)
+    display.text(font2, str(hole_strokes), 195, 162, color=WHITE)
+
+    display.text(font1, "Total", 188, 205, color=WHITE)
+    display.text(font1, str(total_strokes), 225, 205, color=WHITE)
+
+    display.text(font1, "W=+1", 188, 225, color=WATER_BLUE)
+
+
+def draw_ball():
+    cx = int(ball_x + BALL_SIZE // 2)
+    cy = int(ball_y + BALL_SIZE // 2)
+
+    fill_circle(cx, cy, BALL_R, WHITE)
+    draw_circle(cx, cy, BALL_R, BLACK)
+
+
+def draw_aim_marker():
+    if not ball_is_stopped():
+        return
+
+    bx = int(ball_x + BALL_SIZE // 2)
+    by = int(ball_y + BALL_SIZE // 2)
+
+    px = int(bx + aim_dx * 14)
+    py = int(by + aim_dy * 14)
+
+    if 0 <= px < COURSE_W and 0 <= py < SCREEN_H:
+        fill_circle(px, py, 3, BLUE)
+
+
+def draw_frame():
+    display.fill_rect(0, 0, COURSE_W + 1, SCREEN_H, GREEN)
+    draw_side_panel()
+    draw_course_items()
+    draw_aim_marker()
+    draw_ball()
+
+
+# =========================
+# SCREENS
+# =========================
+
+def show_start_screen():
+    display.fill(BLACK)
+    display.text(font2, "GOLF", 75, 35, color=YELLOW)
+    display.text(font1, "No tracking line", 50, 88, color=WHITE)
+    display.text(font1, "More flashing", 60, 112, color=YELLOW)
+    display.text(font1, "Faster ball", 70, 136, color=WHITE)
+    display.text(font1, "Water = +1 stroke", 42, 160, color=WATER_BLUE)
+    display.text(font1, "A Shoot  B Reset", 50, 184, color=WHITE)
+    display.text(font1, "Press A", 85, 215, color=GREEN)
+
+
+def show_water_penalty():
+    display.fill(BLACK)
+    display.text(font2, "WATER", 50, 55, color=WATER_BLUE)
+    display.text(font2, "+1", 85, 105, color=YELLOW)
+    display.text(font1, "Back to last shot", 48, 170, color=WHITE)
+    time.sleep(0.8)
+
+
+def show_hole_score():
+    data = courses[level - 1]
+    par = data["par"]
+
+    name = score_name(hole_strokes, par)
+
+    display.fill(BLACK)
+
+    if name == "DOUBLE BOGEY":
+        display.text(font2, "DOUBLE", 45, 45, color=YELLOW)
+        display.text(font2, "BOGEY", 55, 85, color=YELLOW)
+    elif name == "TRIPLE BOGEY":
+        display.text(font2, "TRIPLE", 45, 45, color=YELLOW)
+        display.text(font2, "BOGEY", 55, 85, color=YELLOW)
+    elif len(name) > 6:
+        display.text(font1, name, 55, 80, color=YELLOW)
+    else:
+        display.text(font2, name, 35, 65, color=YELLOW)
+
+    display.text(font1, str(hole_strokes) + " shots on Par " + str(par), 35, 145, color=WHITE)
+    display.text(font1, "Total shots: " + str(total_strokes), 45, 170, color=WHITE)
+
+    time.sleep(1.3)
+
+
+def show_win_screen():
+    display.fill(BLACK)
+
+    display.text(font2, "ROUND", 55, 25, color=YELLOW)
+    display.text(font2, "DONE", 60, 65, color=YELLOW)
+
+    display.text(font1, "Total shots:", 60, 120, color=WHITE)
+    display.text(font2, str(total_strokes), 100, 140, color=WHITE)
+
+    display.text(font1, "Score: " + final_score_text(), 70, 185, color=WHITE)
+    display.text(font1, "Press B new round", 45, 220, color=GREEN)
+
+
+# =========================
+# HAZARD CHECKING
+# =========================
+
+def hits_obstacle(x, y):
+    data = courses[level - 1]
+
+    for obs in data["obstacles"]:
+        ox, oy, ow, oh = obs
+
+        if rects_overlap(x, y, BALL_SIZE, BALL_SIZE, ox, oy, ow, oh):
+            return True
+
+    return False
+
+
+def ball_in_ellipse_list(ellipse_list):
+    ball_cx = ball_x + BALL_SIZE // 2
+    ball_cy = ball_y + BALL_SIZE // 2
+
+    for e in ellipse_list:
+        rx, ry, rw, rh = e
+
+        cx = rx + rw / 2
+        cy = ry + rh / 2
+        radius_x = rw / 2
+        radius_y = rh / 2
+
+        if radius_x <= 0 or radius_y <= 0:
+            continue
+
+        dx = (ball_cx - cx) / radius_x
+        dy = (ball_cy - cy) / radius_y
+
+        if dx * dx + dy * dy <= 1:
+            return True
+
+    return False
+
+
+def in_bunker():
+    data = courses[level - 1]
+    return ball_in_ellipse_list(data["bunkers"])
+
+
+def in_water():
+    data = courses[level - 1]
+    return ball_in_ellipse_list(data["waters"])
+
+
+def check_hole():
+    data = courses[level - 1]
+    hx, hy = data["hole"]
+
+    hole_cx = hx + HOLE_SIZE // 2
+    hole_cy = hy + HOLE_SIZE // 2
+
+    ball_cx = ball_x + BALL_SIZE // 2
+    ball_cy = ball_y + BALL_SIZE // 2
+
+    dx = ball_cx - hole_cx
+    dy = ball_cy - hole_cy
+
+    distance = math.sqrt(dx * dx + dy * dy)
+
+    if distance < 13:
+        return True
+
+    return False
+
+
+# =========================
+# GAME LOGIC
+# =========================
+
+def ball_is_stopped():
+    if abs(vx) < STOP_SPEED and abs(vy) < STOP_SPEED:
+        return True
+
+    return False
+
+
+def place_ball():
+    global ball_x, ball_y
+    global last_shot_x, last_shot_y
+    global vx, vy, aim_dx, aim_dy
+
+    data = courses[level - 1]
+    ball_x, ball_y = data["start"]
+
+    last_shot_x = ball_x
+    last_shot_y = ball_y
+
+    vx = 0
+    vy = 0
+
+    aim_dx = 0.7
+    aim_dy = -0.7
+
+    draw_frame()
+
+
+def start_hole():
+    global hole_strokes
+
+    hole_strokes = 0
+    place_ball()
+
+
+def reset_current_hole():
+    global hole_strokes, total_strokes
+
+    total_strokes -= hole_strokes
+
+    if total_strokes < 0:
+        total_strokes = 0
+
+    hole_strokes = 0
+    place_ball()
+
+
+def reset_game():
+    global hole_strokes, total_strokes, level, game_won
+
+    make_course()
+
+    hole_strokes = 0
+    total_strokes = 0
+    level = 1
+    game_won = False
+
+    start_hole()
+
+
+def read_aim():
+    global aim_dx, aim_dy
+
+    xValue = xAxis.read_u16()
+    yValue = yAxis.read_u16()
+
+    raw_dx = yValue - CENTER
+    raw_dy = xValue - CENTER
+
+    if abs(raw_dx) < DEADZONE:
+        raw_dx = 0
+
+    if abs(raw_dy) < DEADZONE:
+        raw_dy = 0
+
+    if raw_dx == 0 and raw_dy == 0:
+        return
+
+    length = math.sqrt(raw_dx * raw_dx + raw_dy * raw_dy)
+
+    if length == 0:
+        return
+
+    aim_dx = raw_dx / length
+    aim_dy = raw_dy / length
+
+
+def shoot():
+    global vx, vy, hole_strokes, total_strokes
+    global last_shot_x, last_shot_y
+
+    if ball_is_stopped():
+        last_shot_x = ball_x
+        last_shot_y = ball_y
+
+        vx = aim_dx * SHOT_POWER
+        vy = aim_dy * SHOT_POWER
+
+        hole_strokes += 1
+        total_strokes += 1
+
+
+def water_penalty():
+    global ball_x, ball_y
+    global vx, vy, hole_strokes, total_strokes
+    global pending_water
+
+    pending_water = False
+
+    vx = 0
+    vy = 0
+
+    hole_strokes += 1
+    total_strokes += 1
+
+    show_water_penalty()
+
+    ball_x = last_shot_x
+    ball_y = last_shot_y
+
+    draw_frame()
+
+
+def move_ball():
+    global ball_x, ball_y, vx, vy
+    global pending_water, pending_hole
+
+    if ball_is_stopped():
+        vx = 0
+        vy = 0
+        return
+
+    speed = max(abs(vx), abs(vy))
+    steps = int(speed / 4) + 1
+
+    if steps < 1:
+        steps = 1
+
+    step_vx = vx / steps
+    step_vy = vy / steps
+
+    for s in range(steps):
+        old_x = ball_x
+        old_y = ball_y
+
+        ball_x += step_vx
+
+        if ball_x < 2:
+            ball_x = 2
+            vx = -vx * 0.65
+            step_vx = vx / steps
+
+        if ball_x + BALL_SIZE > COURSE_W - 2:
+            ball_x = COURSE_W - BALL_SIZE - 2
+            vx = -vx * 0.65
+            step_vx = vx / steps
+
+        if hits_obstacle(ball_x, ball_y):
+            ball_x = old_x
+            vx = -vx * 0.65
+            step_vx = vx / steps
+
+        ball_y += step_vy
+
+        if ball_y < 2:
+            ball_y = 2
+            vy = -vy * 0.65
+            step_vy = vy / steps
+
+        if ball_y + BALL_SIZE > SCREEN_H - 2:
+            ball_y = SCREEN_H - BALL_SIZE - 2
+            vy = -vy * 0.65
+            step_vy = vy / steps
+
+        if hits_obstacle(ball_x, ball_y):
+            ball_y = old_y
+            vy = -vy * 0.65
+            step_vy = vy / steps
+
+        if in_water():
+            pending_water = True
+            vx = 0
+            vy = 0
+            return
+
+        if check_hole():
+            pending_hole = True
+            vx = 0
+            vy = 0
+            return
+
+    if in_bunker():
+        vx = vx * BUNKER_FRICTION
+        vy = vy * BUNKER_FRICTION
+    else:
+        vx = vx * FRICTION
+        vy = vy * FRICTION
+
+    if abs(vx) < STOP_SPEED:
+        vx = 0
+
+    if abs(vy) < STOP_SPEED:
+        vy = 0
+
+
+def finish_hole():
+    global level, game_won, ball_x, ball_y, vx, vy
+    global pending_hole
+
+    pending_hole = False
+
+    data = courses[level - 1]
+    hx, hy = data["hole"]
+
+    ball_x = hx + 4
+    ball_y = hy + 4
+    vx = 0
+    vy = 0
+
+    draw_frame()
+
+    time.sleep(0.25)
+
+    show_hole_score()
+
+    if level < NUM_HOLES:
+        level += 1
+        start_hole()
+    else:
+        game_won = True
+
+
+# =========================
+# MAIN GAME
+# =========================
+
+def wait_for_start():
+    show_start_screen()
+
+    while True:
+        if buttonA.value() == 0:
+            time.sleep(0.25)
+            return
+
+        time.sleep(0.05)
+
+
+def game_loop():
+    global game_won
+    global pending_water, pending_hole
+
+    while True:
+        if game_won:
+            show_win_screen()
+
+            if buttonB.value() == 0:
+                time.sleep(0.25)
+                reset_game()
+
+            time.sleep(0.05)
+            continue
+
+        if ball_is_stopped():
+            read_aim()
+
+            if buttonA.value() == 0:
+                shoot()
+                time.sleep(0.12)
+
+            if buttonB.value() == 0:
+                reset_current_hole()
+                time.sleep(0.18)
+
+        move_ball()
+
+        if pending_water:
+            water_penalty()
+
+        elif pending_hole:
+            finish_hole()
+
+        draw_frame()
+
+        time.sleep(0.006)
+
+
+# =========================
+# START
+# =========================
+
+reset_game()
+wait_for_start()
+game_loop()
